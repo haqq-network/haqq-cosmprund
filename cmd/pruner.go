@@ -54,12 +54,109 @@ func pruneCmd() *cobra.Command {
 				if err != nil {
 					fmt.Println(err.Error())
 				}
+
+				// Ethermint-based chains (Haqq, Evmos, …) keep an additional
+				// per-tx index in evmindexer.db that the cosmos tx_index loop
+				// above does not touch. Without this, the indexer keeps
+				// references to cosmos txs that have already been pruned and
+				// grows without bound.
+				if err = pruneEVMIndexer(args[0]); err != nil {
+					fmt.Println(err.Error())
+				}
 			}
 
 			return nil
 		},
 	}
 	return cmd
+}
+
+// pruneEVMIndexer prunes Ethermint's evmindexer.db. Layout (see
+// github.com/evmos/ethermint/indexer/kv_indexer.go):
+//
+//	KeyPrefixTxHash (1)  + hash[32]                     -> TxResult proto
+//	KeyPrefixTxIndex(2)  + blockNumber[8 BE] + idx[8 BE] -> hash[32]
+//
+// We walk every TxIndex row whose blockNumber < pruneHeight, delete it, and
+// delete the TxHash row it points at. TxHash rows can't be located by height
+// directly so we rely on the TxIndex value as the join key.
+func pruneEVMIndexer(home string) error {
+	const (
+		keyPrefixTxHash  byte = 1
+		keyPrefixTxIndex byte = 2
+		txIndexKeyLength      = 1 + 8 + 8
+	)
+
+	pruneHeight := txIdxHeight - int64(blocks) - 10
+	if pruneHeight <= 0 {
+		fmt.Printf("[pruneEVMIndexer] No need to prune (pruneHeight=%d)\n", pruneHeight)
+		return nil
+	}
+
+	idxDB, err := openDB("evmindexer", home)
+	if err != nil {
+		// Not all chains have this DB — treat absence as a no-op rather than
+		// a hard error.
+		fmt.Printf("[pruneEVMIndexer] skipping: %s\n", err.Error())
+		return nil
+	}
+	defer func() {
+		if errClose := idxDB.Close(); errClose != nil {
+			fmt.Println(errClose.Error())
+		}
+	}()
+
+	fmt.Printf("[pruneEVMIndexer] pruning evmindexer up to height %d\n", pruneHeight)
+
+	itr, err := idxDB.Iterator([]byte{keyPrefixTxIndex}, []byte{keyPrefixTxIndex + 1})
+	if err != nil {
+		return err
+	}
+	defer itr.Close()
+
+	bat := idxDB.NewBatch()
+	counter := 0
+	for ; itr.Valid(); itr.Next() {
+		key := itr.Key()
+		if len(key) != txIndexKeyLength {
+			continue
+		}
+		blockNumber := int64(binary.BigEndian.Uint64(key[1:9]))
+		if blockNumber >= pruneHeight {
+			continue
+		}
+
+		hash := itr.Value()
+		if len(hash) == 32 {
+			hashKey := append([]byte{keyPrefixTxHash}, hash...)
+			bat.Delete(hashKey)
+			counter++
+		}
+		bat.Delete(key)
+		counter++
+
+		if counter >= 1000 {
+			if err := bat.WriteSync(); err != nil {
+				fmt.Println(err.Error())
+			}
+			bat.Close()
+			bat = idxDB.NewBatch()
+			counter = 0
+		}
+	}
+
+	if err := bat.WriteSync(); err != nil {
+		fmt.Println(err.Error())
+	}
+	bat.Close()
+
+	if compact {
+		fmt.Println("compacting evmindexer")
+		if err := compactDB(idxDB); err != nil {
+			fmt.Println(err.Error())
+		}
+	}
+	return nil
 }
 
 func pruneTxIndex(home string) error {
@@ -309,19 +406,19 @@ func pruneTMData(home string) error {
 
 	fmt.Println("pruning block store")
 
-	// prune block store
-	// prune one by one instead of range to avoid `panic: pebble: batch too large: >= 4.0 G` issue
-	// (see https://github.com/notional-labs/cosmprund/issues/11)
-	for pruneBlockFrom := base; pruneBlockFrom < pruneHeight-1; pruneBlockFrom += rootmulti.PRUNE_BATCH_SIZE {
-		height := pruneBlockFrom
-		if height >= pruneHeight-1 {
-			height = pruneHeight - 1
+	// PruneBlocks(h) deletes blocks with height < h. We advance the upper bound
+	// by PRUNE_BATCH_SIZE per call so a single batch never exceeds Pebble's 4 GiB
+	// limit (see notional-labs/cosmprund#11), and make sure the final call lands
+	// exactly on pruneHeight so we don't leave a tail of unpruned blocks.
+	for pruneTo := base + rootmulti.PRUNE_BATCH_SIZE; ; pruneTo += rootmulti.PRUNE_BATCH_SIZE {
+		if pruneTo > pruneHeight {
+			pruneTo = pruneHeight
 		}
-
-		_, err = blockStore.PruneBlocks(height)
-		if err != nil {
-			//return err
+		if _, err = blockStore.PruneBlocks(pruneTo); err != nil {
 			fmt.Println(err.Error())
+		}
+		if pruneTo == pruneHeight {
+			break
 		}
 	}
 
@@ -333,17 +430,14 @@ func pruneTMData(home string) error {
 	}
 
 	fmt.Println("pruning state store")
-	// prune state store
-	// prune one by one instead of range to avoid `panic: pebble: batch too large: >= 4.0 G` issue
-	// (see https://github.com/notional-labs/cosmprund/issues/11)
-	for pruneStateFrom := base; pruneStateFrom < pruneHeight-1; pruneStateFrom += rootmulti.PRUNE_BATCH_SIZE {
+	// PruneStates(from, to) deletes states in [from, to). Walk in PRUNE_BATCH_SIZE
+	// windows and clamp the last window to pruneHeight so the tail is covered.
+	for pruneStateFrom := base; pruneStateFrom < pruneHeight; pruneStateFrom += rootmulti.PRUNE_BATCH_SIZE {
 		endHeight := pruneStateFrom + rootmulti.PRUNE_BATCH_SIZE
-		if endHeight >= pruneHeight-1 {
-			endHeight = pruneHeight - 1
+		if endHeight > pruneHeight {
+			endHeight = pruneHeight
 		}
-		err = stateStore.PruneStates(pruneStateFrom, endHeight)
-		if err != nil {
-			//return err
+		if err = stateStore.PruneStates(pruneStateFrom, endHeight); err != nil {
 			fmt.Println(err.Error())
 		}
 	}

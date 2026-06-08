@@ -435,67 +435,101 @@ func (rs *Store) Commit() types.CommitID {
 type empty struct{}
 
 // PruneStores will batch delete a list of heights from each mounted sub-store.
-// Afterwards, pruneHeights is reset.
+// Afterwards, pruneHeights is reset and persisted to disk so a restarted node
+// does not re-attempt the same prune.
 func (rs *Store) PruneStores() {
 	PruneHeights := rs.PruneHeights
-	lenPruneheights := len(PruneHeights)
-	fmt.Printf("[PruneStores] lenPruneheights=(%d)\n", lenPruneheights)
-	if lenPruneheights == 0 {
+	if len(PruneHeights) == 0 {
+		fmt.Println("[PruneStores] nothing to prune")
 		return
 	}
 
+	// Defensively drop the latest committed version: iavl's DeleteVersionsRange
+	// fails with a plain "cannot delete latest saved version" error if the batch
+	// reaches it, which would otherwise leave later stores half-pruned.
+	latest := GetLatestVersion(rs.db)
+	filtered := PruneHeights[:0]
+	for _, h := range PruneHeights {
+		if h < latest {
+			filtered = append(filtered, h)
+		}
+	}
+	PruneHeights = filtered
+	lenPruneheights := len(PruneHeights)
+	fmt.Printf("[PruneStores] lenPruneheights=%d latest=%d\n", lenPruneheights, latest)
+
 	for key, store := range rs.stores {
-		if store.GetStoreType() == types.StoreTypeIAVL {
+		if store.GetStoreType() != types.StoreTypeIAVL {
+			continue
+		}
 
-			// prune one by one instead of range to avoid `panic: pebble: batch too large: >= 4.0 G` issue
-			// (see https://github.com/notional-labs/cosmprund/issues/11)
+		// Unwrap any inter-block cache to reach the underlying IAVL store.
+		store = rs.GetCommitKVStore(key)
+		fmt.Println("pruning store:", key.Name())
 
-			// If the store is wrapped with an inter-block cache, we must first unwrap
-			// it to get the underlying IAVL store.
-			store = rs.GetCommitKVStore(key)
-			fmt.Println("pruning store:", key.Name())
+		for i := 0; i < lenPruneheights; i += PRUNE_BATCH_SIZE {
+			end := i + PRUNE_BATCH_SIZE
+			if end > lenPruneheights {
+				end = lenPruneheights
+			}
+			subRange := PruneHeights[i:end]
+			fmt.Printf("\tpruning range[%d:%d) of %d\n", i, end, lenPruneheights)
 
-			for i := 0; i < lenPruneheights; i += PRUNE_BATCH_SIZE {
-				endPruneheights := i + PRUNE_BATCH_SIZE - 1
-				if endPruneheights > lenPruneheights-1 {
-					endPruneheights = lenPruneheights - 1
+			if err := store.(*iavl.Store).DeleteVersions(subRange...); err != nil {
+				if errCause := errors.Cause(err); errCause == iavltree.ErrVersionDoesNotExist {
+					continue
 				}
-				subRange := PruneHeights[i:endPruneheights]
-				fmt.Printf("\tprunning range[%d-%d] of %d\n", i, endPruneheights, lenPruneheights)
-
-				if err := store.(*iavl.Store).DeleteVersions(subRange...); err != nil {
-					if errCause := errors.Cause(err); errCause != nil && errCause != iavltree.ErrVersionDoesNotExist {
-						fmt.Printf("error pruning store: %s (%s)", key.Name(), err.Error())
-						//if !strings.HasPrefix(err.Error(), "cannot delete latest saved version") {
-						//panic(err)
-						break
-						//}
+				// Don't abandon the rest of this store (or subsequent stores) on
+				// a single bad batch — fall back to per-height deletion so a single
+				// missing/locked version doesn't poison the run.
+				fmt.Printf("\tbatch prune failed on store %s: %s — retrying per height\n", key.Name(), err.Error())
+				for _, h := range subRange {
+					if err := store.(*iavl.Store).DeleteVersions(h); err != nil {
+						if errCause := errors.Cause(err); errCause != iavltree.ErrVersionDoesNotExist {
+							fmt.Printf("\t  skip height %d on %s: %s\n", h, key.Name(), err.Error())
+						}
 					}
 				}
 			}
-
-			fmt.Println("finished pruning store:", key.Name())
 		}
+
+		fmt.Println("finished pruning store:", key.Name())
 	}
 
 	rs.PruneHeights = make([]int64, 0)
+
+	// Persist the empty pruneheights list so the chain doesn't replay this
+	// list on next start.
+	batch := rs.db.NewBatch()
+	defer batch.Close()
+	setPruningHeights(batch, rs.PruneHeights)
+	if err := batch.Write(); err != nil {
+		fmt.Printf("[PruneStores] failed to persist empty pruneheights: %s\n", err.Error())
+	}
 }
 
+// GetAllVersions returns the union of saved versions across every mounted IAVL
+// store. Haqq's modules were mounted at different upgrade heights, so each
+// store has a different version history — reading only the first one would
+// silently skip whole ranges and leave orphans behind.
 func (rs *Store) GetAllVersions() []int {
-
-	versions := []int{}
+	seen := make(map[int]struct{})
 
 	for key, store := range rs.stores {
-		if store.GetStoreType() == types.StoreTypeIAVL {
-			// If the store is wrapped with an inter-block cache, we must first unwrap
-			// it to get the underlying IAVL store.
-			store = rs.GetCommitKVStore(key)
-			is := store.(*iavl.Store)
-			versions = is.GetAllVersions()
-			return versions
+		if store.GetStoreType() != types.StoreTypeIAVL {
+			continue
+		}
+		store = rs.GetCommitKVStore(key)
+		for _, v := range store.(*iavl.Store).GetAllVersions() {
+			seen[v] = struct{}{}
 		}
 	}
 
+	versions := make([]int, 0, len(seen))
+	for v := range seen {
+		versions = append(versions, v)
+	}
+	sort.Ints(versions)
 	return versions
 }
 
